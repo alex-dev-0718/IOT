@@ -1,0 +1,44 @@
+<Solution>
+  <Configurations>
+    <Platform Name="x64" />
+    <Platform Name="x86" />
+  </Configurations>
+  <Folder Name="/Common/">
+    <File Path="Common/IotHttp.cpp" />
+    <File Path="Common/IotHttp.h" />
+    <File Path="Common/IotDiscovery.cpp" />
+    <File Path="Common/IotDiscovery.h" />
+    <File Path="Common/IotBootstrap.h" />
+    <File Path="Common/IotBinary.h" />
+    <File Path="Common/IotPluginApi.h" />
+    <File Path="Common/MiniJson.h" />
+  </Folder>
+  <Folder Name="/IOT Server/">
+    <File Path="IOT Server/server.php" />
+  </Folder>
+  <Folder Name="/TestEnv/">
+    <File Path="TestEnv/Setup-TestEnv.ps1" />
+    <File Path="TestEnv/Start-TestEnv.ps1" />
+    <File Path="TestEnv/Stop-TestEnv.ps1" />
+    <File Path="TestEnv/New-TestFirmware.ps1" />
+  </Folder>
+  <Folder Name="/Solution Items/">
+    <File Path="README.md" />
+    <File Path="CMakeLists.txt" />
+    <File Path="CMakePresets.json" />
+  </Folder>
+  <Folder Name="/Plugins/">
+    <File Path="Plugins/CMakeLists.txt" />
+    <File Path="Plugins/IotPlugin.props" />
+    <Project Path="Plugins/BatteryMonitor/BatteryMonitor.vcxproj" />
+    <Project Path="Plugins/EventLogger/EventLogger.vcxproj" />
+    <Project Path="Plugins/GpsTracker/GpsTracker.vcxproj" />
+    <Project Path="Plugins/TempSensor/TempSensor.vcxproj" />
+  </Folder>
+  <Folder Name="/Plugins/Test cases/">
+    <Project Path="Plugins/BrokenStart/BrokenStart.vcxproj" />
+    <Project Path="Plugins/NotAPlugin/NotAPlugin.vcxproj" />
+  </Folder>
+  <Project Path="IOT Client/IOT Client.vcxproj" />
+  <Project Path="IOT Manager/IOT Manager.vcxproj" />
+</Solution>

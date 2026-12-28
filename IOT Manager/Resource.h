@@ -1,0 +1,58 @@
+//{{NO_DEPENDENCIES}}
+// Microsoft Visual C++ generated include file.
+// Used by IOTManager.rc
+//
+#define IDR_MAINFRAME					128
+#define IDM_ABOUTBOX					0x0010
+#define IDD_ABOUTBOX					100
+#define IDS_ABOUTBOX					101
+#define IDD_IOT_MANAGER_DIALOG				102
+#define IDC_EDIT_SERVERS				1000
+#define IDC_EDIT_KEY					1001
+#define IDC_CHECK_INSECURE				1002
+#define IDC_BTN_CONNECT					1003
+#define IDC_STATIC_STATUS				1004
+#define IDC_LIST_DEVICES				1005
+#define IDC_BTN_REFRESH					1006
+#define IDC_EDIT_TAG					1007
+#define IDC_BTN_SETTAG					1008
+#define IDC_EDIT_FWVER					1009
+#define IDC_BTN_UPGRADE					1010
+#define IDC_BTN_UNINSTALL				1011
+#define IDC_BTN_SAVE_LOCAL				1012
+#define IDC_PROGRESS_FW					1013
+#define IDC_STATIC_PROGRESS				1014
+#define IDC_BTN_LOAD_LOCAL				1015
+#define IDC_BTN_DELETE					1016
+#define IDC_LIST_LOG					1017
+#define IDC_STATIC_TAG					1018
+#define IDC_STATIC_FWVER				1019
+#define IDC_COMBO_PLUGIN				1020
+#define IDC_BTN_REMOVE_PLUGIN			1021
+#define IDC_EDIT_PLUGINVER				1022
+#define IDC_BTN_INSTALL_PLUGIN			1023
+#define IDC_STATIC_PLUGIN				1024
+#define IDC_STATIC_PLUGINVER			1025
+#define IDD_CONSOLE						130
+#define IDC_CONSOLE_STATUS				1026
+#define IDC_CONSOLE_OUT					1027
+#define IDC_CONSOLE_CMD					1028
+#define IDC_CONSOLE_SEND				1029
+#define IDC_BTN_CONSOLE					1030
+#define IDC_EDIT_LOWV					1031
+#define IDC_EDIT_LOWA					1032
+#define IDC_STATIC_PARAMS				1033
+#define IDC_STATIC_LOWV					1034
+#define IDC_STATIC_LOWA					1035
+
+// Next default values for new objects
+//
+#ifdef APSTUDIO_INVOKED
+#ifndef APSTUDIO_READONLY_SYMBOLS
+
+#define _APS_NEXT_RESOURCE_VALUE	131
+#define _APS_NEXT_CONTROL_VALUE		1036
+#define _APS_NEXT_SYMED_VALUE		101
+#define _APS_NEXT_COMMAND_VALUE		32771
+#endif
+#endif

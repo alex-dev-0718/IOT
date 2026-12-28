@@ -1,0 +1,21 @@
+# IOT Client configuration (key=value). Copy to client.conf next to the executable.
+# Broadcast servers are found automatically:
+#   1. servers listed below (optional)  2. servers remembered from earlier runs / advertised by servers
+#   3. scan of this machine and the local /24 network(s) on scan_ports + scan_paths (?action=ping)
+# If the current server stops responding the search starts again.
+#servers=http://192.168.1.10/iot/server.php, https://iot.example.com/server.php
+# Internet bootstrap (servers on other networks). Default: built-in list from Common/IotBootstrap.h.
+# Entries: server URLs, host names / IPs (common ports + paths tried), or URLs of a JSON directory
+# file {"servers":[...]}. Leave empty to disable.
+#bootstrap=http://65.19.178.51/iot/server.php, iot.example.com, https://example.com/iot-servers.json
+auto_scan=1
+scan_subnet=1
+scan_ports=80,8080,8081,443
+scan_paths=/iot/server.php,/server.php
+key=CHANGE_ME_DEVICE_KEY
+state=iot_device.state
+tag=Lab sensor
+firmware=1.0.0
+# accept self-signed HTTPS certificates (development only)
+insecure=0
+timeout_ms=8000
