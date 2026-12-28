@@ -13,6 +13,9 @@
 // at run time: client --bootstrap / bootstrap= in client.conf.
 #pragma once
 
+// IOT_BOOTSTRAP_SERVERS: comma-separated list of bootstrap entries (any of the three forms above).
+// Parsed at run time by iot::discovery::ScanOptions::DefaultBootstrap() via SplitList(); whitespace
+// around entries is ignored. Only defined here when the build has not already supplied its own value.
 #ifndef IOT_BOOTSTRAP_SERVERS
 #define IOT_BOOTSTRAP_SERVERS "http://65.19.178.51/iot/server.php,iot-broadcast"
 #endif

@@ -44,14 +44,21 @@
 #define IDC_STATIC_PARAMS				1033
 #define IDC_STATIC_LOWV					1034
 #define IDC_STATIC_LOWA					1035
+#define IDD_UPGRADE						131
+#define IDC_UPG_LIST					1036
+#define IDC_UPG_METHOD					1037
+#define IDC_UPG_FILE					1038
+#define IDC_UPG_BROWSE					1039
+#define IDC_UPG_HINT					1040
+#define IDC_UPG_VERSION					1041
 
 // Next default values for new objects
 //
 #ifdef APSTUDIO_INVOKED
 #ifndef APSTUDIO_READONLY_SYMBOLS
 
-#define _APS_NEXT_RESOURCE_VALUE	131
-#define _APS_NEXT_CONTROL_VALUE		1036
+#define _APS_NEXT_RESOURCE_VALUE	132
+#define _APS_NEXT_CONTROL_VALUE		1042
 #define _APS_NEXT_SYMED_VALUE		101
 #define _APS_NEXT_COMMAND_VALUE		32771
 #endif

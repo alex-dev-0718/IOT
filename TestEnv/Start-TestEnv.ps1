@@ -1,7 +1,8 @@
 # Starts a complete local test setup:
 #   server 1 : XAMPP Apache  -> http://localhost/iot/server.php  and https://localhost/iot/server.php
 #   server 2 : php -S        -> http://127.0.0.1:8081/server.php  (same MySQL DB)
-#   N simulated devices (each in its own console window, own state file)
+#   N simulated devices (each in its own console window; one executable per device - the device
+#   keeps all its data inside its own copy of iot_client.exe, created once with --clone)
 #   the MFC manager
 param(
 	[int]$Devices = 3,
@@ -64,10 +65,12 @@ $devRoot = Join-Path $PSScriptRoot 'devices'
 for ($i = 1; $i -le $Devices; $i++) {
 	$dir = Join-Path $devRoot "device$i"
 	New-Item -ItemType Directory -Force $dir | Out-Null
+	$exe = Join-Path $dir 'iot_client.exe'
+	if (-not (Test-Path $exe)) { & $client --clone $exe | Out-Null }   # new device = fresh copy of the program
 	$cfg = $lists[($i - 1) % $lists.Count]
-	$argLine = "--state device.state --tag `"Test device $i`" --key CHANGE_ME_DEVICE_KEY $($cfg.extra)"
+	$argLine = "--tag `"Test device $i`" --key CHANGE_ME_DEVICE_KEY $($cfg.extra)"
 	if ($cfg.servers) { $argLine = "--server `"$($cfg.servers)`" " + $argLine }
-	Start-Process $client -ArgumentList $argLine -WorkingDirectory $dir
+	Start-Process $exe -ArgumentList $argLine -WorkingDirectory $dir
 	Write-Host ("Started device $i ({0})" -f $(if ($cfg.servers) { "prefers $($cfg.servers)" } else { 'automatic discovery' }))
 }
 

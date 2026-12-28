@@ -211,6 +211,8 @@
     <ClInclude Include="..\Common\MiniJson.h" />
     <ClInclude Include="LocalDb.h" />
     <ClInclude Include="ConsoleDlg.h" />
+    <ClInclude Include="UpgradeDlg.h" />
+    <ClInclude Include="..\Common\IotBinary.h" />
     <ClInclude Include="ManagerClient.h" />
     <ClInclude Include="framework.h" />
     <ClInclude Include="IOT Manager.h" />
@@ -228,6 +230,7 @@
     </ClCompile>
     <ClCompile Include="LocalDb.cpp" />
     <ClCompile Include="ConsoleDlg.cpp" />
+    <ClCompile Include="UpgradeDlg.cpp" />
     <ClCompile Include="ManagerClient.cpp" />
     <ClCompile Include="IOT Manager.cpp" />
     <ClCompile Include="IOT ManagerDlg.cpp" />

@@ -36,7 +36,7 @@ The server stores firmware and plugin packages in 512 KB pieces, so `max_allowed
 ## Automatic discovery (no configuration needed)
 The manager and the clients find a broadcast server automatically and connect to it. Everything happens over HTTP/HTTPS (`Common/IotDiscovery.*`). They try candidates in this order:
 1. **Preferred URLs** (optional): the manager's server box, or the client's `servers=` / `--server`.
-2. **Known servers**: the last working server, plus *peers*. Every server's `ping` lists the other servers that share its database. The manager keeps known servers in its local DB, the client in its state file.
+2. **Known servers**: the last working server, plus *peers*. Every server's `ping` lists the other servers that share its database. The manager keeps known servers in its local DB, the client in its embedded data.
 3. **Internet bootstrap** (servers on other networks, which a scan can't reach): the well-known entries in [Common/IotBootstrap.h](Common/IotBootstrap.h). Each entry can be:
    - a server URL
    - a host name or IP: common ports and paths are tried. A DNS name with several A records reaches several servers, so adding a server is just adding a DNS record.
@@ -60,14 +60,24 @@ In production, use HTTPS with trusted certificates, because any host that answer
 cmake -S . -B build && cmake --build build
 ./build/IOT\ Client/iot_client --server http://192.168.1.10/server.php --key CHANGE_ME_DEVICE_KEY --tag "Lab"
 ```
-Options can also come from `client.conf` (see `client.conf.example`). Run several simulated devices by giving each its own `--state` file.
+Options can also come from an optional `client.conf` that you create yourself (see `client.conf.example`); the client never creates it.
+
+### One executable = one device (no data files)
+The client is a *simulated* device, so it keeps **all** its data inside its own executable, like a device's flash memory. That data is its identity, tag, firmware version and images, parameters, known servers and plugins. It is stored in a data block appended to the program (`EmbeddedStore`), and the client writes no data files next to itself.
+- **More devices:** each copy of the executable is a separate device. Use `iot_client --clone <file>` to write a fresh copy without data. Starting the same executable twice is refused.
+- `--info` shows the embedded data, and `--factory-reset` erases it. **Uninstall** from the manager also erases it and leaves the bare program.
+- `--import-state <file>` migrates a device from an older version (state file + `.plugins` folder + `.firmware.bin`) into the executable, then deletes those files.
+- **How the executable is rewritten** depends on the platform:
+  - Windows: the running image can't be overwritten, but it can be renamed. The new file takes its place, and the hidden `iot_client.exe.old~<pid>` is deleted when the process exits, or on the next start after a crash.
+  - Linux/macOS: the new file is written next to it and atomically renamed over it.
+- **Plugins** run from memory. On Linux they use an anonymous `memfd` and never touch the disk. On macOS a temp file is unlinked right after loading. On Windows a hidden temporary copy in `%TEMP%` exists only while the plugin is loaded. Each plugin's scratch `data_dir` is a temp folder that is removed when the plugin unloads.
 Networking uses only OS facilities: sockets for `http://`, WinHTTP (Windows) or OpenSSL (Linux/macOS) for `https://`.
 
 **macOS** (written for macOS but not yet compiled or tested on a Mac): you need Xcode command line tools and CMake. For `https://`, also install `brew install openssl@3`; CMake finds Homebrew's OpenSSL automatically, and without it the client supports `http://` only. The minimum macOS version is 10.15. For plugins that run on both Apple Silicon and Intel, build with `-DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"`. The manager detects such files as `macos-universal`.
 
 ## Firmware parameters (limits and alarms)
-When you upgrade firmware, you can also set **firmware parameters**. Use the *Low voltage limit (V)* and *Low current limit (A)* fields on the "Firmware parameters" row; leave a field empty to keep the device's current value.
-- The parameters travel with the upgrade command. The device applies them **only after the firmware installed successfully**, and keeps them in its state file (`params=`).
+In the **Upgrade Firmware** dialog you can also set **firmware parameters**: *Low voltage limit (V)* and *Low current limit (A)*. Leave a field empty to keep the device's current value.
+- The parameters travel with the upgrade command. The device applies them **only after the firmware installed successfully**, and keeps them in its embedded data.
 - The device checks every sensor reading against its limits:
   - When a limit is crossed, it raises `LOW_VOLTAGE` / `LOW_CURRENT` (and `HIGH_VOLTAGE` / `HIGH_CURRENT` if the `high_*_limit` keys are set), logs `ALARM ...`, and logs `alarm cleared ...` when the reading recovers.
   - Active alarms are reported in every heartbeat.
@@ -75,7 +85,7 @@ When you upgrade firmware, you can also set **firmware parameters**. Use the *Lo
 - The API is generic: `upgrade` accepts `params` as an object of up to 16 entries, with lower-case keys and number or short text values. That makes adding more parameters easy.
 
 ## Device console
-In the manager, select one device and click **Console...** to open that device's **simulated console**. It is not a shell on the host OS.
+In the manager, select one device and click **Console...** to open that device's **simulated console**. It is not a shell on the host OS. Besides the commands below, `flash` shows the firmware banks and upgrade methods.
 - The window shows the device's console output: recent history first, then live lines as the device prints them.
 - You can type the device's built-in commands: `help`, `status`, `sensors`, `plugins`, `net`, `uptime`, `log [n]`, `version` and `echo`. `clear` clears the window, and the Up/Down keys browse your command history.
 - The device joins within one heartbeat interval (about 5 s). After that, a command takes well under a second to come back.
@@ -83,7 +93,16 @@ In the manager, select one device and click **Console...** to open that device's
 
 ## Manager
 Enter the server URLs (one per line) and the manager key, then click **Find Server & Connect**.
-- **Upgrade Firmware...**: enter a version, pick the image. The firmware is uploaded and every selected device downloads it, verifies its CRC32 and installs it. The progress appears in the list and in the progress bar.
+- **Upgrade Firmware...** opens the upgrade dialog. The selected devices are grouped by platform, because each platform reports its own **upgrade methods**. For each platform group you choose a method and a firmware file; the version and firmware parameters are set once for all groups. Every device downloads its file, verifies the CRC32 and installs it with the chosen method. The progress appears in the list and in the progress bar.
+
+  | Method | Platforms | What the device does |
+  |---|---|---|
+  | `flash` | all | Writes the image over the active bank of its embedded flash |
+  | `ab` | all | Writes the inactive bank, re-reads it from the executable and checks the CRC (self-test), then switches. The previous image stays in the other bank |
+  | `exe-swap` | Windows | The file must be an `iot_client.exe` for the device's platform. The device swaps its program (rename the running image, put the new one in place), keeps its data, and starts again in the same console |
+  | `exec-replace` | Linux, macOS | The file must be an `iot_client` executable for the device's platform. The device atomically replaces its program, keeps its data, and `exec`s into it (same PID) |
+
+  The dialog rejects an executable built for the wrong platform, and so does the device if one is pushed through the API. With the executable methods, the device reports *restarting* and then *installed* once the new program is running. The console command `flash` shows the banks and the methods a device supports.
 - **Uninstall**: the device removes its software and reports *uninstalled*.
 - **Save / Load Local DB**: device information is stored in `%LOCALAPPDATA%\IOTManager\iotmanager.db`. It uses the Windows built-in `winsqlite3`, so no extra DLLs are needed. The settings are stored there too, and the key is encrypted with DPAPI.
 

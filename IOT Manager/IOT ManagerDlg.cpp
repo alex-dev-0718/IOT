@@ -8,6 +8,9 @@
 #include "IOT ManagerDlg.h"
 #include "afxdialogex.h"
 #include "ConsoleDlg.h"
+#include "UpgradeDlg.h"
+#include "../Common/IotBinary.h"
+#include <map>
 
 #include <algorithm>
 #include <memory>
@@ -54,29 +57,43 @@ END_MESSAGE_MAP()
 
 // helpers
 
+// Threading model of this file:
+//  - Message handlers and all methods touching MFC controls, m_db or m_devices run on the UI thread.
+//  - Network calls (m_client) run on a single worker thread: the UI queues lambdas with PostJob.
+//    Those lambdas must NOT touch MFC controls; they report back with PostLog (WM_APP_LOG) or by
+//    posting WM_APP_DEVICES, which the UI thread handles in OnLogMessage / OnDevicesResult.
+//  - Lambdas capture copies of the data they need (ids, strings, file bytes), never UI state.
+
 namespace {
 
-const UINT_PTR kRefreshTimer = 1;
-const UINT kRefreshMs = 2000;
-const ULONGLONG kMaxFirmwareBytes = 32ull * 1024 * 1024;
+const UINT_PTR kRefreshTimer = 1;   // timer id for the periodic device-list refresh
+const UINT kRefreshMs = 2000;       // refresh interval in ms (slowed to every 5th tick while failing, see OnTimer)
+const ULONGLONG kMaxFirmwareBytes = 32ull * 1024 * 1024;   // upload size limit for firmware and plugin files (32 MB)
 
+// Column indexes of the device list control (must match the InsertColumn order in OnInitDialog
+// and the cols[] array in FillRow).
 enum Column { ColId, ColStatus, ColIp, ColTag, ColFirmware, ColFwStatus, ColPlugins, ColLastSeen, ColVoltage, ColCurrent, ColParams, ColAlarms, ColPlatform, ColServer };
 
+// Converts a UTF-8 std::string (protocol/DB encoding) to a UTF-16 CString for the UI.
 CString W(const std::string& s)
 {
 	return CString(CA2W(s.c_str(), CP_UTF8));
 }
 
+// Converts a UTF-16 CString from the UI to a UTF-8 std::string.
 std::string U8(const CString& s)
 {
 	return std::string(CW2A(s, CP_UTF8));
 }
 
 // Per-user DPAPI encryption so the manager key is not stored in clear text in the local DB.
+// Returns the encrypted blob as single-line Base64, or an empty string on failure.
+// Only the same Windows user on the same machine can decrypt it (Unprotect).
 std::string Protect(const std::string& plain)
 {
 	DATA_BLOB in{ static_cast<DWORD>(plain.size()), reinterpret_cast<BYTE*>(const_cast<char*>(plain.data())) }, out{};
 	if (!CryptProtectData(&in, L"IOTManager", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out)) return std::string();
+	// first call only computes the Base64 length, second call writes the text
 	DWORD len = 0;
 	CryptBinaryToStringA(out.pbData, out.cbData, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, nullptr, &len);
 	std::string b64(len, '\0');
@@ -86,6 +103,9 @@ std::string Protect(const std::string& plain)
 	return b64;
 }
 
+// Reverses Protect: decodes the Base64 text and decrypts it with DPAPI.
+// Returns the plain key, or an empty string if the input is empty/invalid or was
+// encrypted by another user or machine.
 std::string Unprotect(const std::string& b64)
 {
 	DWORD len = 0;
@@ -99,7 +119,10 @@ std::string Unprotect(const std::string& b64)
 	return plain;
 }
 
+// Builds the text of the "Plugins" column from a device's plugin states, e.g.
 // "temp_sensor 1.0.0 running [temperature_c=22.9 humidity_pct=44.1]; gps 0.3 downloading 40%"
+// Adds progress for busy plugins, the error message for failed ones and the telemetry
+// key/value pairs for running ones. Returns "-" if there are no plugins.
 CString FormatPlugins(const std::vector<PluginState>& plugins)
 {
 	CString out;
@@ -121,45 +144,8 @@ CString FormatPlugins(const std::vector<PluginState>& plugins)
 	return out.IsEmpty() ? CString(L"-") : out;
 }
 
-// Target platform of a plugin binary from its header: PE (Windows), ELF (Linux), Mach-O (macOS).
-std::string DetectPluginPlatform(const std::string& d)
-{
-	auto u16 = [&](size_t o) { return o + 2 <= d.size() ? static_cast<unsigned>(static_cast<unsigned char>(d[o]) | (static_cast<unsigned char>(d[o + 1]) << 8)) : 0u; };
-	auto u32 = [&](size_t o) { return o + 4 <= d.size() ? (u16(o) | (u16(o + 2) << 16)) : 0u; };
-	if (d.size() > 0x40 && d[0] == 'M' && d[1] == 'Z') {
-		size_t pe = u32(0x3C);
-		if (pe + 6 <= d.size() && d.compare(pe, 4, std::string("PE\0\0", 4)) == 0) {
-			switch (u16(pe + 4)) {
-			case 0x8664: return "windows-x64";
-			case 0x014C: return "windows-x86";
-			case 0xAA64: return "windows-arm64";
-			case 0x01C4: return "windows-arm";
-			}
-		}
-		return std::string();
-	}
-	if (d.size() > 0x14 && d.compare(0, 4, "\x7F" "ELF") == 0) {
-		switch (u16(0x12)) {
-		case 0x3E: return "linux-x64";
-		case 0x03: return "linux-x86";
-		case 0xB7: return "linux-arm64";
-		case 0x28: return "linux-arm";
-		}
-		return std::string();
-	}
-	if (d.size() > 8) {
-		unsigned magic = u32(0);
-		if (magic == 0xBEBAFECAu) return "macos-universal";   // CA FE BA BE (fat binary)
-		if (magic == 0xFEEDFACFu) {
-			switch (u32(4)) {
-			case 0x01000007u: return "macos-x64";
-			case 0x0100000Cu: return "macos-arm64";
-			}
-		}
-	}
-	return std::string();
-}
-
+// Checks a plugin name (derived from the file name): 1-64 chars, starts with a letter or
+// digit, then only letters, digits, '_', '.' or '-'. Mirrors the server-side validation.
 bool ValidPluginName(const std::string& n)
 {
 	if (n.empty() || n.size() > 64 || !isalnum(static_cast<unsigned char>(n[0]))) return false;
@@ -168,6 +154,8 @@ bool ValidPluginName(const std::string& n)
 	return true;
 }
 
+// Splits the "servers" edit box text into UTF-8 server URLs. Entries may be separated by
+// new lines, commas, semicolons or spaces; empty entries are skipped.
 std::vector<std::string> SplitServers(const CString& text)
 {
 	std::vector<std::string> out;
@@ -190,6 +178,7 @@ CIOTManagerDlg::CIOTManagerDlg(CWnd* pParent /*=nullptr*/)
 	m_hIcon = AfxGetApp()->LoadIcon(IDR_MAINFRAME);
 }
 
+// Binds the member control objects to the dialog template controls.
 void CIOTManagerDlg::DoDataExchange(CDataExchange* pDX)
 {
 	CDialogEx::DoDataExchange(pDX);
@@ -199,6 +188,7 @@ void CIOTManagerDlg::DoDataExchange(CDataExchange* pDX)
 	DDX_Control(pDX, IDC_COMBO_PLUGIN, m_pluginCombo);
 }
 
+// Maps window messages, button clicks and the worker's WM_APP_* messages to handlers.
 BEGIN_MESSAGE_MAP(CIOTManagerDlg, CDialogEx)
 	ON_WM_SYSCOMMAND()
 	ON_WM_PAINT()
@@ -226,6 +216,9 @@ END_MESSAGE_MAP()
 
 // CIOTManagerDlg message handlers
 
+// Dialog initialization (UI thread): sets up the list columns and resize anchors, opens the
+// local DB and shows the cached devices, loads settings, starts the worker thread and the
+// refresh timer, and queues the automatic server discovery/connection.
 BOOL CIOTManagerDlg::OnInitDialog()
 {
 	CDialogEx::OnInitDialog();
@@ -255,6 +248,7 @@ BOOL CIOTManagerDlg::OnInitDialog()
 	SetIcon(m_hIcon, TRUE);			// Set big icon
 	SetIcon(m_hIcon, FALSE);		// Set small icon
 
+	// device list columns (indexes = enum Column)
 	m_list.SetExtendedStyle(LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
 	m_list.InsertColumn(ColId, L"Device ID", LVCFMT_LEFT, 130);
 	m_list.InsertColumn(ColStatus, L"Status", LVCFMT_LEFT, 75);
@@ -273,8 +267,9 @@ BOOL CIOTManagerDlg::OnInitDialog()
 	m_progress.SetRange(0, 100);
 	m_log.SetHorizontalExtent(2000);
 
-	SetupAnchors();
+	SetupAnchors();   // must run while the controls still have their designed positions
 
+	// show the last saved snapshot immediately, before the server answers
 	std::string err;
 	if (m_db.Open(LocalDb::DefaultPath(), err)) {
 		AddLog(L"Local database: " + CString(LocalDb::DefaultPath().c_str()));
@@ -296,6 +291,7 @@ BOOL CIOTManagerDlg::OnInitDialog()
 	return TRUE;  // return TRUE  unless you set the focus to a control
 }
 
+// Overridden so that pressing Enter does nothing (the dialog closes only via Cancel/X).
 void CIOTManagerDlg::OnOK()
 {
 	// Enter must not close the manager.
@@ -352,6 +348,9 @@ HCURSOR CIOTManagerDlg::OnQueryDragIcon()
 
 // ------------------------------------------------------------------ worker thread
 
+// Starts the single network worker thread (called once from OnInitDialog).
+// The thread waits for jobs in m_jobs and runs them one at a time in FIFO order, so all
+// ManagerClient calls are serialized. It exits when m_quit is set (StopWorker).
 void CIOTManagerDlg::StartWorker()
 {
 	m_quit = false;
@@ -365,11 +364,14 @@ void CIOTManagerDlg::StartWorker()
 				job = std::move(m_jobs.front());
 				m_jobs.pop_front();
 			}
+			// run outside the lock so the UI can keep queuing jobs while a request is in progress
 			job();
 		}
 	});
 }
 
+// Stops the worker (UI thread, from OnDestroy): discards queued jobs, signals m_quit and
+// waits for the thread to finish. Blocks until a job that is currently running returns.
 void CIOTManagerDlg::StopWorker()
 {
 	{
@@ -381,6 +383,9 @@ void CIOTManagerDlg::StopWorker()
 	if (m_worker.joinable()) m_worker.join();
 }
 
+// Queues a job for the worker thread and wakes it. Called on the UI thread.
+// The job runs later on the worker: it may use m_client but must not touch MFC controls,
+// m_db or m_devices; it reports results via PostLog / PostMessage.
 void CIOTManagerDlg::PostJob(std::function<void()> job)
 {
 	{
@@ -391,12 +396,19 @@ void CIOTManagerDlg::PostJob(std::function<void()> job)
 }
 
 // Callable from any thread.
+// Sends a log line to the UI thread via WM_APP_LOG (handled by OnLogMessage).
+// status = true also shows the first line of the text in the connection status label.
+// The heap-allocated CString is owned by the receiver; it is deleted here if posting fails.
 void CIOTManagerDlg::PostLog(const CString& text, bool status)
 {
 	CString* p = new CString(text);
 	if (!::PostMessage(m_hWnd, WM_APP_LOG, status ? 1 : 0, reinterpret_cast<LPARAM>(p))) delete p;
 }
 
+// Starts (or restarts) the connection to a broadcast server (UI thread).
+// Reads servers/key/insecure from the controls, saves them, enables live refresh and queues a
+// worker job that configures m_client and connects (discovering servers if needed), followed
+// by a refresh. forceScan = true makes the client rescan for servers even if one is known.
 void CIOTManagerDlg::QueueConnect(bool forceScan)
 {
 	CString serversText, key;
@@ -409,10 +421,12 @@ void CIOTManagerDlg::QueueConnect(bool forceScan)
 	m_lastRefreshOk = true;
 	SetDlgItemText(IDC_STATIC_STATUS, L"Searching for a broadcast server...");
 	std::string k = U8(key);
-	std::vector<std::string> known = m_knownServers;
+	std::vector<std::string> known = m_knownServers;   // copy: the lambda must not read UI-thread members
+	// worker thread from here on
 	PostJob([this, servers, k, insecure, known, forceScan] {
 		m_client.Configure(servers, k, insecure);
-		if (m_client.KnownServers().empty()) m_client.SetKnownServers(known);
+		if (m_client.KnownServers().empty()) m_client.SetKnownServers(known);   // seed with servers persisted from earlier runs
+		// discovery progress goes to the log; the noisy "server not available" lines are suppressed
 		m_client.SetDiscoveryLog([this](const std::string& s) {
 			if (s.rfind("server not available", 0) != 0) PostLog(W(s));
 		});
@@ -426,9 +440,14 @@ void CIOTManagerDlg::QueueConnect(bool forceScan)
 	QueueRefresh();
 }
 
+// Queues one device-list refresh (UI thread; called by the timer and after every command).
+// Does nothing while live refresh is paused or if a refresh is already queued/running
+// (m_refreshPending), so slow servers do not cause a backlog. The worker fetches the devices
+// and posts a DevicesResult to the UI via WM_APP_DEVICES.
 void CIOTManagerDlg::QueueRefresh()
 {
 	if (!m_connectRequested || m_refreshPending.exchange(true)) return;
+	// worker thread: build the result and hand it over; OnDevicesResult takes ownership
 	PostJob([this] {
 		DevicesResult* r = new DevicesResult;
 		r->ok = m_client.GetDevices(r->devices, r->error);
@@ -440,10 +459,14 @@ void CIOTManagerDlg::QueueRefresh()
 	});
 }
 
+// WM_APP_DEVICES handler (UI thread): takes ownership of the DevicesResult posted by the
+// refresh job. Persists a changed known-server list, updates the status label and the device
+// list on success, and logs errors only when they change (to avoid flooding the log while
+// retrying). Results are ignored while live refresh is paused.
 LRESULT CIOTManagerDlg::OnDevicesResult(WPARAM, LPARAM lParam)
 {
 	std::unique_ptr<DevicesResult> r(reinterpret_cast<DevicesResult*>(lParam));
-	static std::string lastError;
+	static std::string lastError;   // last logged refresh error; empty while connected
 	if (!m_connectRequested) return 0;   // paused while showing local DB data
 	if (r->knownServers != m_knownServers && !r->knownServers.empty()) {
 		m_knownServers = r->knownServers;
@@ -474,6 +497,8 @@ LRESULT CIOTManagerDlg::OnDevicesResult(WPARAM, LPARAM lParam)
 	return 0;
 }
 
+// WM_APP_LOG handler (UI thread): takes ownership of the posted CString and appends it to the
+// log (multi-line text joined with " | "). wParam == 1 also puts its first line in the status label.
 LRESULT CIOTManagerDlg::OnLogMessage(WPARAM wParam, LPARAM lParam)
 {
 	std::unique_ptr<CString> text(reinterpret_cast<CString*>(lParam));
@@ -490,6 +515,8 @@ LRESULT CIOTManagerDlg::OnLogMessage(WPARAM wParam, LPARAM lParam)
 
 // ------------------------------------------------------------------ list handling
 
+// Writes all column texts of one list row from a DeviceInfo (UI thread).
+// Only cells whose text actually changed are updated, which avoids flicker on every refresh.
 void CIOTManagerDlg::FillRow(int row, const DeviceInfo& d)
 {
 	CString status = d.state == "uninstalled" ? L"Uninstalled" : (d.online ? L"Online" : L"Offline");
@@ -498,6 +525,7 @@ void CIOTManagerDlg::FillRow(int row, const DeviceInfo& d)
 	CString ip = W(d.ip);
 	if (!d.localIp.empty() && d.localIp != d.ip) ip += L" / " + W(d.localIp);
 
+	// firmware status: add progress while an operation runs, or the error message if it failed
 	CString fw = W(d.fwStatus);
 	if (d.fwStatus == "downloading" || d.fwStatus == "verifying" || d.fwStatus == "installing" || d.fwStatus == "uninstalling")
 		fw.AppendFormat(L" %d%%", d.fwProgress);
@@ -511,6 +539,7 @@ void CIOTManagerDlg::FillRow(int row, const DeviceInfo& d)
 	v.Format(L"%.3f", d.voltage);
 	a.Format(L"%.3f", d.current);
 
+	// device parameters arrive as a JSON object; show them as "key=value, ..."
 	CString params, alarms;
 	mj::Value pv;
 	if (mj::Value::parse(d.paramsJson, pv))
@@ -532,6 +561,10 @@ void CIOTManagerDlg::FillRow(int row, const DeviceInfo& d)
 	}
 }
 
+// Shows a new device list (UI thread). live = false marks the data as cached (local DB).
+// If the rows are the same devices in the same order, cells are updated in place; otherwise
+// the list is rebuilt while keeping the previous selection (by device id). Afterwards the
+// progress bar and the plugin combo are updated for the selection.
 void CIOTManagerDlg::ApplyDevices(const std::vector<DeviceInfo>& devices, bool live)
 {
 	m_liveData = live;
@@ -560,6 +593,9 @@ void CIOTManagerDlg::ApplyDevices(const std::vector<DeviceInfo>& devices, bool l
 }
 
 // Lists the plugins present on the selected devices (for "Remove Plugin").
+// Builds the sorted, distinct plugin names; if they equal the current combo items nothing is
+// touched (so an open dropdown/selection is not disturbed), otherwise the combo is refilled
+// and the previous selection kept when still present.
 void CIOTManagerDlg::UpdatePluginCombo()
 {
 	std::vector<std::string> names;
@@ -587,6 +623,7 @@ void CIOTManagerDlg::UpdatePluginCombo()
 	m_pluginCombo.SetCurSel(sel != CB_ERR ? sel : (names.empty() ? -1 : 0));
 }
 
+// Returns the device ids of the selected list rows (rows map 1:1 to m_devices).
 std::vector<std::string> CIOTManagerDlg::SelectedIds() const
 {
 	std::vector<std::string> ids;
@@ -598,6 +635,8 @@ std::vector<std::string> CIOTManagerDlg::SelectedIds() const
 	return ids;
 }
 
+// Updates the progress bar and progress label for the first selected device: shows an active
+// plugin operation if one runs and no firmware operation is busy, otherwise the firmware status.
 void CIOTManagerDlg::UpdateProgressForSelection()
 {
 	POSITION pos = m_list.GetFirstSelectedItemPosition();
@@ -623,6 +662,8 @@ void CIOTManagerDlg::UpdateProgressForSelection()
 	SetDlgItemText(IDC_STATIC_PROGRESS, text);
 }
 
+// LVN_ITEMCHANGED handler: when the selection changes, refreshes the progress display and the
+// plugin combo, and copies the tag of a single selected device into the tag edit box.
 void CIOTManagerDlg::OnListItemChanged(NMHDR* pNMHDR, LRESULT* pResult)
 {
 	LPNMLISTVIEW p = reinterpret_cast<LPNMLISTVIEW>(pNMHDR);
@@ -638,6 +679,8 @@ void CIOTManagerDlg::OnListItemChanged(NMHDR* pNMHDR, LRESULT* pResult)
 	*pResult = 0;
 }
 
+// Appends a time-stamped line to the log list box (UI thread only; other threads use PostLog).
+// Keeps at most 500 lines and scrolls to the newest one.
 void CIOTManagerDlg::AddLog(const CString& text)
 {
 	CString line = CTime::GetCurrentTime().Format(L"[%H:%M:%S] ") + text;
@@ -648,6 +691,9 @@ void CIOTManagerDlg::AddLog(const CString& text)
 
 // ------------------------------------------------------------------ settings
 
+// Loads the settings from the local DB into the controls and m_knownServers:
+// "servers" (preferred servers, newline separated), "known_servers" (discovered servers),
+// "manager_key" (DPAPI-encrypted; a placeholder is shown if none is stored) and "insecure".
 void CIOTManagerDlg::LoadSettings()
 {
 	std::string servers, key, insecure;
@@ -659,6 +705,7 @@ void CIOTManagerDlg::LoadSettings()
 	std::string known;
 	m_knownServers.clear();
 	if (m_db.GetSetting("known_servers", known)) {
+		// split the newline-separated list, skipping empty lines
 		size_t pos = 0;
 		while (pos <= known.size()) {
 			size_t nl = known.find('\n', pos);
@@ -673,6 +720,8 @@ void CIOTManagerDlg::LoadSettings()
 	if (m_db.GetSetting("insecure", insecure)) CheckDlgButton(IDC_CHECK_INSECURE, insecure == "1" ? BST_CHECKED : BST_UNCHECKED);
 }
 
+// Saves the server list, the manager key (encrypted with Protect) and the insecure flag from
+// the controls to the local DB. Called whenever a connection is (re)started.
 void CIOTManagerDlg::SaveSettings()
 {
 	CString serversText, key;
@@ -687,17 +736,25 @@ void CIOTManagerDlg::SaveSettings()
 
 // ------------------------------------------------------------------ commands
 
+// The command handlers below run on the UI thread: they validate the selection, ask for
+// confirmation, copy the needed data and queue a worker job that calls the server. Each one
+// ends with QueueRefresh so the list shows the new state soon.
+
+// "Connect": reconnects with the current settings and forces a new server scan.
 void CIOTManagerDlg::OnBnClickedConnect()
 {
 	QueueConnect(true);
 }
 
+// "Refresh": refreshes the list now; if live refresh was paused (local DB view) it reconnects.
 void CIOTManagerDlg::OnBnClickedRefresh()
 {
 	if (!m_connectRequested) QueueConnect(false);
 	else QueueRefresh();
 }
 
+// "Set Tag": sets the tag from the tag edit box (trimmed; empty clears it) on every selected
+// device. The worker sends one request per device and logs each result.
 void CIOTManagerDlg::OnBnClickedSetTag()
 {
 	std::vector<std::string> ids = SelectedIds();
@@ -716,90 +773,92 @@ void CIOTManagerDlg::OnBnClickedSetTag()
 	QueueRefresh();
 }
 
+// "Upgrade": firmware upgrade of the selected devices.
+// CUpgradeDlg groups the devices by platform and lets the user pick a firmware file and an
+// upgrade method per group, plus a version and optional parameters. The files are read here on
+// the UI thread; the worker then uploads each distinct file only once (several groups may use
+// the same image) and queues one upgrade command per group.
 void CIOTManagerDlg::OnBnClickedUpgrade()
 {
 	std::vector<std::string> ids = SelectedIds();
 	if (ids.empty()) { AfxMessageBox(L"Select one or more devices to upgrade.", MB_ICONINFORMATION); return; }
 	if (!m_connectRequested) { AfxMessageBox(L"Connect to a broadcast server first.", MB_ICONINFORMATION); return; }
-	CString version;
-	GetDlgItemText(IDC_EDIT_FWVER, version);
-	version.Trim();
-	if (version.IsEmpty()) {
-		AfxMessageBox(L"Enter the firmware version (e.g. 1.1.0) before choosing the firmware file.", MB_ICONINFORMATION);
-		GetDlgItem(IDC_EDIT_FWVER)->SetFocus();
-		return;
-	}
+	std::vector<DeviceInfo> selected;
+	for (const auto& d : m_devices)
+		if (std::find(ids.begin(), ids.end(), d.deviceId) != ids.end()) selected.push_back(d);
 
-	// optional firmware parameters (empty field = keep the device's current value)
-	mj::Value params = mj::Value::MakeObject();
-	CString paramText;
-	const struct { UINT id; const char* key; const wchar_t* label; } fields[] = {
-		{ IDC_EDIT_LOWV, "low_voltage_limit", L"Low voltage limit" },
-		{ IDC_EDIT_LOWA, "low_current_limit", L"Low current limit" },
-	};
-	for (const auto& f : fields) {
-		CString text;
-		GetDlgItemText(f.id, text);
-		text.Trim();
-		if (text.IsEmpty()) continue;
-		wchar_t* end = nullptr;
-		double value = wcstod(text, &end);
-		if (!end || *end != L'\0' || !std::isfinite(value) || value < 0) {
-			AfxMessageBox(CString(f.label) + L" must be a number >= 0 (or empty to keep the current value).", MB_ICONWARNING);
-			GetDlgItem(f.id)->SetFocus();
-			return;
-		}
-		params[f.key] = value;
-		paramText.AppendFormat(L"\n  %s = %s", W(f.key).GetString(), text.GetString());
-	}
-	CFileDialog dlg(TRUE, nullptr, nullptr, OFN_FILEMUSTEXIST | OFN_HIDEREADONLY,
-		L"Firmware images (*.bin;*.hex;*.img;*.fw)|*.bin;*.hex;*.img;*.fw|All files (*.*)|*.*||", this);
+	CUpgradeDlg dlg(CUpgradeDlg::BuildGroups(selected), this);
 	if (dlg.DoModal() != IDOK) return;
 
-	std::string data;
-	try {
-		CFile file(dlg.GetPathName(), CFile::modeRead | CFile::shareDenyWrite);
-		ULONGLONG len = file.GetLength();
-		if (len == 0 || len > kMaxFirmwareBytes) {
-			AfxMessageBox(L"Firmware file must be between 1 byte and 32 MB.", MB_ICONWARNING);
+	// read every distinct firmware file once (several platforms may share one image)
+	std::map<CString, std::string> files;   // file path -> file contents
+	for (const auto& g : dlg.m_groups) {
+		if (files.count(g.file)) continue;
+		try {
+			CFile file(g.file, CFile::modeRead | CFile::shareDenyWrite);
+			ULONGLONG len = file.GetLength();
+			if (len == 0 || len > kMaxFirmwareBytes) throw new CFileException(CFileException::genericException);
+			std::string data(static_cast<size_t>(len), '\0');
+			if (file.Read(&data[0], static_cast<UINT>(len)) != len) throw new CFileException(CFileException::endOfFile);
+			files[g.file] = std::move(data);
+		} catch (CException* e) {
+			e->Delete();
+			AfxMessageBox(L"Cannot read the firmware file " + g.file, MB_ICONERROR);
 			return;
 		}
-		data.resize(static_cast<size_t>(len));
-		if (file.Read(&data[0], static_cast<UINT>(len)) != len) throw new CFileException(CFileException::endOfFile);
-	} catch (CException* e) {
-		e->Delete();
-		AfxMessageBox(L"Cannot read the firmware file.", MB_ICONERROR);
-		return;
 	}
 
-	CString msg;
-	msg.Format(L"Upgrade %u device(s) to firmware %s using\n%s ?", static_cast<unsigned>(ids.size()), version.GetString(), dlg.GetPathName().GetString());
-	msg += paramText.IsEmpty() ? CString(L"\n\nFirmware parameters: unchanged") : L"\n\nFirmware parameters:" + paramText;
-	if (AfxMessageBox(msg, MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+	// One upgrade request per platform group: target devices, platform, method id,
+	// fileKey (UTF-8 path, key into the data map) and fileName (shown to the server/log).
+	struct Job { std::vector<std::string> ids; std::string platform, method, fileKey, fileName; };
+	std::vector<Job> jobs;
+	for (const auto& g : dlg.m_groups) {
+		CString name = g.file.Mid(g.file.ReverseFind(L'\\') + 1);
+		jobs.push_back({ g.deviceIds, g.platform, g.methods[static_cast<size_t>(g.method)].id, U8(g.file), U8(name) });
+		AddLog(L"Upgrade " + W(g.platform) + L": " + W(jobs.back().method) + L" with " + name);
+	}
+	// copies for the worker lambda (UTF-8 keys, no MFC objects)
+	std::map<std::string, std::string> data;   // fileKey -> file contents
+	for (const auto& f : files) data[U8(f.first)] = f.second;
+	std::string ver = U8(dlg.m_version);
+	mj::Value params = dlg.m_params;
 
-	std::string name = U8(dlg.GetFileName()), ver = U8(version);
-	AddLog(L"Uploading firmware " + version + L" (" + dlg.GetFileName() + L")...");
-	PostJob([this, ids, name, ver, data, params] {
-		std::string err;
-		long long fwId = 0;
-		if (!m_client.UploadFirmware(name, ver, data, fwId, err)) {
-			PostLog(L"Firmware upload failed: " + W(err));
-			return;
-		}
-		CString line;
-		line.Format(L"Firmware uploaded (id %lld, %u bytes)", fwId, static_cast<unsigned>(data.size()));
-		PostLog(line);
-		int queued = 0;
-		if (m_client.Upgrade(ids, fwId, params, queued, err)) {
-			line.Format(L"Upgrade queued for %d of %u device(s); progress is shown in the list.", queued, static_cast<unsigned>(ids.size()));
-			PostLog(line);
-		} else {
-			PostLog(L"Upgrade request failed: " + W(err));
+	// worker thread: upload each file once, then queue the upgrade for each group
+	PostJob([this, jobs, data, ver, params] {
+		std::map<std::string, long long> uploaded;   // file -> firmware id
+		for (const auto& j : jobs) {
+			std::string err;
+			long long fwId = 0;
+			auto it = uploaded.find(j.fileKey);
+			if (it != uploaded.end()) {
+				fwId = it->second;
+			} else {
+				const std::string& bytes = data.at(j.fileKey);
+				if (!m_client.UploadFirmware(j.fileName, ver, bytes, fwId, err)) {
+					PostLog(L"Firmware upload failed (" + W(j.fileName) + L"): " + W(err));
+					continue;   // skip this group; a later group with the same file will retry the upload
+				}
+				uploaded[j.fileKey] = fwId;
+				CString line;
+				line.Format(L"Firmware %s uploaded (id %lld, %u bytes)", W(j.fileName).GetString(), fwId, static_cast<unsigned>(bytes.size()));
+				PostLog(line);
+			}
+			int queued = 0;   // number of devices the server actually queued the command for
+			CString line;
+			if (m_client.Upgrade(j.ids, fwId, j.method, params, queued, err)) {
+				line.Format(L"Upgrade (%s, method %s) queued for %d of %u device(s).", W(j.platform).GetString(), W(j.method).GetString(),
+					queued, static_cast<unsigned>(j.ids.size()));
+				PostLog(line);
+			} else {
+				PostLog(L"Upgrade request failed (" + W(j.platform) + L"): " + W(err));
+			}
 		}
 	});
 	QueueRefresh();
 }
 
+// "Uninstall": after confirmation, asks the server to queue an uninstall command (removal of
+// the client software) for the selected devices.
 void CIOTManagerDlg::OnBnClickedUninstall()
 {
 	std::vector<std::string> ids = SelectedIds();
@@ -822,6 +881,8 @@ void CIOTManagerDlg::OnBnClickedUninstall()
 	QueueRefresh();
 }
 
+// "Delete": after confirmation, removes the selected device records from the server database
+// (one request per device). Running devices re-register on their next heartbeat.
 void CIOTManagerDlg::OnBnClickedDelete()
 {
 	std::vector<std::string> ids = SelectedIds();
@@ -839,6 +900,7 @@ void CIOTManagerDlg::OnBnClickedDelete()
 	QueueRefresh();
 }
 
+// "Save Local": stores the currently shown devices in the local DB (UI thread, no network).
 void CIOTManagerDlg::OnBnClickedSaveLocal()
 {
 	if (m_devices.empty()) { AfxMessageBox(L"There are no devices to save.", MB_ICONINFORMATION); return; }
@@ -852,6 +914,8 @@ void CIOTManagerDlg::OnBnClickedSaveLocal()
 	}
 }
 
+// "Load Local": shows the devices saved in the local DB and pauses live refresh so the cached
+// view is not overwritten. "Refresh" or "Connect" resumes live data.
 void CIOTManagerDlg::OnBnClickedLoadLocal()
 {
 	std::vector<DeviceInfo> cached;
@@ -868,6 +932,9 @@ void CIOTManagerDlg::OnBnClickedLoadLocal()
 	AddLog(line);
 }
 
+// "Install Plugin": lets the user pick a plugin library, checks it locally (size, binary
+// platform, required exports, valid name), warns about devices with a different platform,
+// then the worker uploads it once and queues the install command for the selected devices.
 void CIOTManagerDlg::OnBnClickedInstallPlugin()
 {
 	std::vector<std::string> ids = SelectedIds();
@@ -901,7 +968,8 @@ void CIOTManagerDlg::OnBnClickedInstallPlugin()
 		return;
 	}
 
-	std::string platform = DetectPluginPlatform(data);
+	// platform string of the binary (e.g. windows-x64, linux-arm64, macos-universal); empty = unknown format
+	std::string platform = iot::DetectBinaryPlatform(data);
 	if (platform.empty()) {
 		AfxMessageBox(L"The file is not a recognized plugin library (Windows DLL, Linux .so or macOS .dylib).", MB_ICONWARNING);
 		return;
@@ -920,6 +988,8 @@ void CIOTManagerDlg::OnBnClickedInstallPlugin()
 		return;
 	}
 
+	// count selected devices whose reported platform does not match the binary
+	// (a macOS universal binary matches every macos-* device); they are warned about, not excluded
 	unsigned mismatched = 0;
 	for (const auto& id : ids)
 		for (const auto& d : m_devices)
@@ -934,6 +1004,7 @@ void CIOTManagerDlg::OnBnClickedInstallPlugin()
 
 	std::string ver = U8(version);
 	AddLog(L"Uploading plugin " + title + L" " + version + L" (" + W(platform) + L")...");
+	// worker thread: upload, then queue installation using the returned plugin id
 	PostJob([this, ids, name, ver, platform, data] {
 		std::string err;
 		long long pluginId = 0;
@@ -953,6 +1024,8 @@ void CIOTManagerDlg::OnBnClickedInstallPlugin()
 	QueueRefresh();
 }
 
+// "Remove Plugin": after confirmation, queues removal of the plugin chosen in the combo on the
+// selected devices; the log shows for how many devices the server queued it.
 void CIOTManagerDlg::OnBnClickedRemovePlugin()
 {
 	std::vector<std::string> ids = SelectedIds();
@@ -982,6 +1055,8 @@ void CIOTManagerDlg::OnBnClickedRemovePlugin()
 
 // ------------------------------------------------------------------ window management
 
+// Refresh timer (every kRefreshMs, UI thread): queues a refresh; QueueRefresh itself skips it
+// if one is still pending or live refresh is paused.
 void CIOTManagerDlg::OnTimer(UINT_PTR nIDEvent)
 {
 	// While no server is reachable, search every 10 s instead of every 2 s.
@@ -989,6 +1064,10 @@ void CIOTManagerDlg::OnTimer(UINT_PTR nIDEvent)
 	CDialogEx::OnTimer(nIDEvent);
 }
 
+// "Console": opens a modeless console window for exactly one selected device. The console uses
+// its own connection, so it gets the server list (current server first, then the configured
+// ones), the known servers, the key and the insecure flag. Its HWND is remembered in m_consoles
+// (after dropping already closed windows) so OnDestroy can close it.
 void CIOTManagerDlg::OnBnClickedConsole()
 {
 	std::vector<std::string> ids = SelectedIds();
@@ -1014,6 +1093,9 @@ void CIOTManagerDlg::OnBnClickedConsole()
 	}
 }
 
+// Window teardown (UI thread): closes open consoles, stops the timer and the worker thread,
+// then removes WM_APP_* messages still in the queue and frees their heap payloads (otherwise
+// they would leak, since their handlers no longer run).
 void CIOTManagerDlg::OnDestroy()
 {
 	for (HWND h : m_consoles)
@@ -1029,6 +1111,10 @@ void CIOTManagerDlg::OnDestroy()
 	CDialogEx::OnDestroy();
 }
 
+// Records the initial client size and each resizable control's rectangle (OnInitDialog).
+// The table says per control whether it moves right/down with the dialog or stretches in
+// width/height: the device list grows in both directions, the bottom controls move down,
+// the progress bar and the log stretch horizontally, and Cancel sticks to the bottom-right.
 void CIOTManagerDlg::SetupAnchors()
 {
 	struct Def { UINT id; bool moveX, moveY, sizeX, sizeY; };
@@ -1038,16 +1124,9 @@ void CIOTManagerDlg::SetupAnchors()
 		{ IDC_STATIC_TAG, false, true, false, false },
 		{ IDC_EDIT_TAG, false, true, false, false },
 		{ IDC_BTN_SETTAG, false, true, false, false },
-		{ IDC_STATIC_FWVER, false, true, false, false },
-		{ IDC_EDIT_FWVER, false, true, false, false },
 		{ IDC_BTN_UPGRADE, false, true, false, false },
 		{ IDC_BTN_UNINSTALL, false, true, false, false },
 		{ IDC_BTN_DELETE, false, true, false, false },
-		{ IDC_STATIC_PARAMS, false, true, false, false },
-		{ IDC_STATIC_LOWV, false, true, false, false },
-		{ IDC_EDIT_LOWV, false, true, false, false },
-		{ IDC_STATIC_LOWA, false, true, false, false },
-		{ IDC_EDIT_LOWA, false, true, false, false },
 		{ IDC_STATIC_PLUGIN, false, true, false, false },
 		{ IDC_COMBO_PLUGIN, false, true, false, false },
 		{ IDC_BTN_REMOVE_PLUGIN, false, true, false, false },
@@ -1077,6 +1156,8 @@ void CIOTManagerDlg::SetupAnchors()
 	}
 }
 
+// Repositions the anchored controls by the difference between the current and the initial
+// client size. Uses DeferWindowPos to move all controls in one step (less flicker).
 void CIOTManagerDlg::OnSize(UINT nType, int cx, int cy)
 {
 	CDialogEx::OnSize(nType, cx, cy);
@@ -1095,6 +1176,7 @@ void CIOTManagerDlg::OnSize(UINT nType, int cx, int cy)
 	Invalidate();
 }
 
+// Prevents the window from being made smaller than its designed (initial) size.
 void CIOTManagerDlg::OnGetMinMaxInfo(MINMAXINFO* lpMMI)
 {
 	if (m_initialClient.cx > 0) {

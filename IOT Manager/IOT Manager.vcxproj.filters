@@ -42,6 +42,12 @@
     <ClInclude Include="ConsoleDlg.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="UpgradeDlg.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\Common\IotBinary.h">
+      <Filter>Common</Filter>
+    </ClInclude>
     <ClInclude Include="ManagerClient.h">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -72,6 +78,9 @@
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="ConsoleDlg.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="UpgradeDlg.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="ManagerClient.cpp">

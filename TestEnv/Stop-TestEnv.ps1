@@ -1,5 +1,5 @@
 # Stops the simulated devices, the manager and broadcast server 2 (php -S :8081).
-# XAMPP Apache/MySQL are left running. -ResetData empties the iot tables and device state files.
+# XAMPP Apache/MySQL are left running. -ResetData empties the iot tables and deletes the device executables.
 param(
 	[switch]$ResetData,
 	[string]$Xampp = 'C:\xampp'
@@ -17,7 +17,8 @@ foreach ($p in $targets) {
 }
 
 if ($ResetData) {
+	Start-Sleep 1   # let the stopped executables release their files
 	& (Join-Path $Xampp 'mysql\bin\mysql.exe') -u iot -piot_password -h 127.0.0.1 iot -e "DELETE FROM commands; DELETE FROM firmwares; DELETE FROM devices;" 2>$null
 	Remove-Item -Recurse -Force (Join-Path $PSScriptRoot 'devices') -ErrorAction SilentlyContinue
-	Write-Host 'Server data and device state files reset.'
+	Write-Host 'Server data reset and device executables deleted.'
 }
